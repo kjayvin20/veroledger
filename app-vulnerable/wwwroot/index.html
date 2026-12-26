@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VeroLedger — B2B Client & Invoice Portal</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 2rem; }
+    .container { max-width: 960px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; padding-bottom: 1rem; margin-bottom: 1.5rem; }
+    h1 { margin: 0; font-size: 1.5rem; color: #38bdf8; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 1.25rem; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 1.25rem; }
+    h2 { margin-top: 0; font-size: 1.1rem; color: #f8fafc; }
+    input, textarea, button { width: 100%; box-sizing: border-box; margin-top: 0.5rem; padding: 0.6rem; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
+    button { background: #0284c7; border: none; font-weight: 600; cursor: pointer; margin-top: 0.75rem; }
+    button:hover { background: #0369a1; }
+    pre { background: #020617; padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; color: #a5f3fc; white-space: pre-wrap; }
+    .ticket { border-top: 1px solid #334155; padding-top: 0.6rem; margin-top: 0.6rem; }
+    .hidden { display: none; }
+    .badge { background: #334155; padding: 0.25rem 0.6rem; border-radius: 999px; font-size: 0.8rem; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>VeroLedger</h1>
+        <small>Enterprise Client Billing &amp; Support Portal</small>
+      </div>
+      <div id="sessionBadge" class="badge">Not signed in</div>
+    </header>
+
+    <div id="loginCard" class="card" style="max-width: 420px; margin: 2rem auto;">
+      <h2>Client Portal Sign In</h2>
+      <p style="font-size: 0.85rem; color: #94a3b8;">Demo client account: <code>alice</code> / <code>Alice123!</code></p>
+      <input id="username" placeholder="Username" value="alice" />
+      <input id="password" type="password" placeholder="Password" value="Alice123!" />
+      <button onclick="login()">Sign In</button>
+      <pre id="loginError" class="hidden"></pre>
+    </div>
+
+    <div id="dashboard" class="grid hidden">
+      <div class="card">
+        <h2>My Invoices &amp; Lookup</h2>
+        <button onclick="loadMyInvoices()">Refresh My Invoices</button>
+        <pre id="myInvoicesOut">Click Refresh to load assigned invoices...</pre>
+        <input id="invoiceId" type="number" placeholder="Invoice ID (e.g., 1001)" value="1001" />
+        <button onclick="lookupInvoice()">Fetch Invoice Details</button>
+        <pre id="invoiceDetailOut"></pre>
+      </div>
+
+      <div class="card">
+        <h2>Product Catalog Search</h2>
+        <input id="searchQuery" placeholder="Search products (e.g., Ledger)" value="Ledger" />
+        <button onclick="searchProducts()">Search Catalog</button>
+        <pre id="searchOut"></pre>
+      </div>
+
+      <div class="card">
+        <h2>Support Tickets</h2>
+        <input id="ticketSubject" placeholder="Subject" />
+        <textarea id="ticketMessage" rows="3" placeholder="Describe your billing question..."></textarea>
+        <button onclick="submitTicket()">Submit Ticket</button>
+        <div id="ticketFeed"></div>
+      </div>
+
+      <div class="card">
+        <h2>Admin Diagnostics Console</h2>
+        <p style="font-size: 0.85rem; color: #94a3b8;">Restricted to <code>admin</code> role JWTs.</p>
+        <input id="pingHost" placeholder="Target host (e.g., 127.0.0.1)" value="127.0.0.1" />
+        <button onclick="runPing()">Run Connectivity Check</button>
+        <button onclick="loadUsers()">List All Portal Users</button>
+        <pre id="adminOut"></pre>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let token = "";
+
+    async function api(path, options = {}) {
+      const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+      const res = await fetch(path, { ...options, headers });
+      const text = await res.text();
+      try { return { status: res.status, data: JSON.parse(text) }; }
+      catch { return { status: res.status, data: text }; }
+    }
+
+    async function login() {
+      const res = await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({
+          username: document.getElementById("username").value,
+          password: document.getElementById("password").value
+        })
+      });
+      if (res.status !== 200) {
+        const err = document.getElementById("loginError");
+        err.classList.remove("hidden");
+        err.textContent = JSON.stringify(res.data, null, 2);
+        return;
+      }
+      token = res.data.token;
+      localStorage.setItem("vl_token", token);
+      document.getElementById("sessionBadge").textContent = `${res.data.user.username} (${res.data.user.role})`;
+      document.getElementById("loginCard").classList.add("hidden");
+      document.getElementById("dashboard").classList.remove("hidden");
+      loadMyInvoices();
+      loadTickets();
+    }
+
+    async function loadMyInvoices() {
+      const res = await api("/api/invoices");
+      document.getElementById("myInvoicesOut").textContent = JSON.stringify(res.data, null, 2);
+    }
+
+    async function lookupInvoice() {
+      const id = document.getElementById("invoiceId").value;
+      const res = await api(`/api/invoices/${id}`);
+      document.getElementById("invoiceDetailOut").textContent = JSON.stringify(res.data, null, 2);
+    }
+
+    async function searchProducts() {
+      const q = encodeURIComponent(document.getElementById("searchQuery").value);
+      const res = await api(`/api/products/search?q=${q}`);
+      document.getElementById("searchOut").textContent = JSON.stringify(res.data, null, 2);
+    }
+
+    async function submitTicket() {
+      await api("/api/tickets", {
+        method: "POST",
+        body: JSON.stringify({
+          subject: document.getElementById("ticketSubject").value,
+          message: document.getElementById("ticketMessage").value
+        })
+      });
+      document.getElementById("ticketSubject").value = "";
+      document.getElementById("ticketMessage").value = "";
+      loadTickets();
+    }
+
+    async function loadTickets() {
+      const res = await api("/api/tickets");
+      const feed = document.getElementById("ticketFeed");
+      // Intentionally renders unescaped HTML to demonstrate Stored XSS
+      feed.innerHTML = res.data.map(t =>
+        `<div class="ticket"><strong>${t.subject}</strong> <small>(${t.author})</small><div>${t.message}</div></div>`
+      ).join("");
+    }
+
+    async function runPing() {
+      const host = document.getElementById("pingHost").value;
+      const res = await api("/api/admin/ping", { method: "POST", body: JSON.stringify({ host }) });
+      document.getElementById("adminOut").textContent = JSON.stringify(res.data, null, 2);
+    }
+
+    async function loadUsers() {
+      const res = await api("/api/admin/users");
+      document.getElementById("adminOut").textContent = JSON.stringify(res.data, null, 2);
+    }
+  </script>
+</body>
+</html>

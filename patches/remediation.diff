@@ -1,0 +1,907 @@
+diff --git a/app-vulnerable/Dockerfile b/app-patched/Dockerfile
+index 5f78161..e43399e 100644
+--- a/app-vulnerable/Dockerfile
++++ b/app-patched/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
++﻿FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+ WORKDIR /src
+ COPY VeroLedger.csproj .
+ RUN dotnet restore
+@@ -9,5 +9,7 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0
+ RUN apt-get update && apt-get install -y --no-install-recommends iputils-ping && rm -rf /var/lib/apt/lists/*
+ WORKDIR /app
+ COPY --from=build /app/publish .
++RUN chown -R app:app /app
++USER app
+ EXPOSE 8080
+ ENTRYPOINT ["dotnet", "VeroLedger.dll"]
+diff --git a/app-vulnerable/Program.cs b/app-patched/Program.cs
+index e2fcbc8..26d0120 100644
+--- a/app-vulnerable/Program.cs
++++ b/app-patched/Program.cs
+@@ -1,70 +1,101 @@
+-using System.Diagnostics;
++﻿using System.Diagnostics;
++using System.Net;
+ using System.Security.Cryptography;
+ using System.Text;
+ using System.Text.Json;
++using System.Text.RegularExpressions;
+ using Microsoft.Data.Sqlite;
+ 
+ var builder = WebApplication.CreateBuilder(args);
++
++// PATCH #6: Suppress Kestrel Server banner
++builder.WebHost.ConfigureKestrel(options => options.AddServerHeader = false);
++
+ var app = builder.Build();
+ 
+ const string DbConnectionString = "Data Source=portal.db";
+-const string WeakJwtSecret = "secret123"; // Intentionally weak HMAC secret
++
++// PATCH #2: Cryptographically strong 256-bit JWT signing key (env var or runtime CSPRNG)
++var jwtSigningKey = Encoding.UTF8.GetBytes(Environment.GetEnvironmentVariable("JWT_SECRET") ?? string.Empty);
++if (jwtSigningKey.Length < 32)
++{
++    jwtSigningKey = RandomNumberGenerator.GetBytes(32);
++}
+ 
+ InitializeDatabase();
+ 
+-// VULNERABILITY #6: Security Misconfiguration (Leaky headers + full stack traces)
++// PATCH #6: Hardened security headers & sanitized 500 error handling (no stack traces)
+ app.Use(async (context, next) =>
+ {
+-    context.Response.Headers["X-Powered-By"] = "ASP.NET Core 10.0 / VeroLedger-Dev";
++    context.Response.OnStarting(() =>
++    {
++        context.Response.Headers.Remove("X-Powered-By");
++        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
++        context.Response.Headers["X-Frame-Options"] = "DENY";
++        context.Response.Headers["Referrer-Policy"] = "no-referrer";
++        context.Response.Headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()";
++        context.Response.Headers["Content-Security-Policy"] =
++            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
++        return Task.CompletedTask;
++    });
++
+     try
+     {
+         await next();
+     }
+     catch (Exception ex)
+     {
+-        context.Response.StatusCode = 500;
+-        context.Response.ContentType = "application/json";
+-        await context.Response.WriteAsync(JsonSerializer.Serialize(new
++        app.Logger.LogError(ex, "Unhandled exception processing {Path}", context.Request.Path);
++        if (!context.Response.HasStarted)
+         {
+-            error = "Unhandled Server Exception",
+-            detail = ex.Message,
+-            stackTrace = ex.ToString()
+-        }));
++            context.Response.StatusCode = 500;
++            context.Response.ContentType = "application/json";
++            await context.Response.WriteAsync(JsonSerializer.Serialize(new
++            {
++                error = "An internal server error occurred."
++            }));
++        }
+     }
+ });
+ 
+ app.UseDefaultFiles();
+ app.UseStaticFiles();
+ 
+-// 1. AUTHENTICATION (POST /api/auth/login)
++// 1. AUTHENTICATION (POST /api/auth/login) with PBKDF2 password verification
+ app.MapPost("/api/auth/login", (LoginRequest req) =>
+ {
++    if (string.IsNullOrWhiteSpace(req.Username) || string.IsNullOrWhiteSpace(req.Password))
++        return Results.Unauthorized();
++
+     using var conn = new SqliteConnection(DbConnectionString);
+     conn.Open();
+     using var cmd = conn.CreateCommand();
+-    cmd.CommandText = "SELECT Id, Username, Role, CompanyName FROM Users WHERE Username = @u AND Password = @p";
+-    cmd.Parameters.AddWithValue("@u", req.Username ?? "");
+-    cmd.Parameters.AddWithValue("@p", req.Password ?? "");
++    cmd.CommandText = "SELECT Id, Username, Password, Role, CompanyName FROM Users WHERE Username = @u";
++    cmd.Parameters.AddWithValue("@u", req.Username.Trim());
+ 
+     using var reader = cmd.ExecuteReader();
+     if (!reader.Read())
+         return Results.Unauthorized();
+ 
++    var storedPasswordHash = reader.GetString(2);
++    if (!VerifyPassword(req.Password, storedPasswordHash))
++        return Results.Unauthorized();
++
+     var user = new UserClaims(
+         reader.GetInt32(0),
+         reader.GetString(1),
+-        reader.GetString(2),
+-        reader.GetString(3)
++        reader.GetString(3),
++        reader.GetString(4)
+     );
+ 
+-    var token = CreateJwt(user);
++    var token = CreateJwt(user, jwtSigningKey);
+     return Results.Ok(new { token, user });
+ });
+ 
+-// List current user's own invoices (baseline legitimate view)
++// List current user's own invoices
+ app.MapGet("/api/invoices", (HttpContext ctx) =>
+ {
+-    var user = Authenticate(ctx);
++    var user = Authenticate(ctx, jwtSigningKey);
+     if (user is null) return Results.Unauthorized();
+ 
+     using var conn = new SqliteConnection(DbConnectionString);
+@@ -88,11 +119,10 @@ app.MapGet("/api/invoices", (HttpContext ctx) =>
+     return Results.Ok(list);
+ });
+ 
+-// 2. VULNERABILITY #1: IDOR / BOLA (GET /api/invoices/{id})
+-// Checks that the user is logged in, but never verifies OwnerUserId == user.Sub
++// 2. PATCH #1: Enforce object-level ownership on GET /api/invoices/{id}
+ app.MapGet("/api/invoices/{id:int}", (int id, HttpContext ctx) =>
+ {
+-    var user = Authenticate(ctx);
++    var user = Authenticate(ctx, jwtSigningKey);
+     if (user is null) return Results.Unauthorized();
+ 
+     using var conn = new SqliteConnection(DbConnectionString);
+@@ -105,28 +135,38 @@ app.MapGet("/api/invoices/{id:int}", (int id, HttpContext ctx) =>
+     if (!reader.Read())
+         return Results.NotFound(new { error = "Invoice not found" });
+ 
++    var ownerId = reader.GetInt32(1);
++    var isAdmin = string.Equals(user.Role, "admin", StringComparison.OrdinalIgnoreCase);
++    if (ownerId != user.Sub && !isAdmin)
++        return Results.StatusCode(403);
++
+     return Results.Ok(new
+     {
+         id = reader.GetInt32(0),
+-        ownerUserId = reader.GetInt32(1),
++        ownerUserId = ownerId,
+         clientName = reader.GetString(2),
+         amount = reader.GetDouble(3),
+         status = reader.GetString(4),
+-        internalNotes = reader.GetString(5)
++        internalNotes = isAdmin ? reader.GetString(5) : "[Restricted to internal finance]"
+     });
+ });
+ 
+-// 3. VULNERABILITY #3: SQL INJECTION (GET /api/products/search?q=)
+-// Direct string interpolation into SQL query
++// 3. PATCH #3: Parameterized SQL query with escaped LIKE wildcards
+ app.MapGet("/api/products/search", (string? q, HttpContext ctx) =>
+ {
+-    var user = Authenticate(ctx);
++    var user = Authenticate(ctx, jwtSigningKey);
+     if (user is null) return Results.Unauthorized();
+ 
++    var escapedTerm = (q ?? string.Empty)
++        .Replace(@"\", @"\\")
++        .Replace("%", @"\%")
++        .Replace("_", @"\_");
++
+     using var conn = new SqliteConnection(DbConnectionString);
+     conn.Open();
+     using var cmd = conn.CreateCommand();
+-    cmd.CommandText = $"SELECT Id, Sku, Name, Price FROM Products WHERE IsInternal = 0 AND Name LIKE '%{q ?? ""}%'";
++    cmd.CommandText = @"SELECT Id, Sku, Name, Price FROM Products WHERE IsInternal = 0 AND Name LIKE @q ESCAPE '\'";
++    cmd.Parameters.AddWithValue("@q", $"%{escapedTerm}%");
+ 
+     var results = new List<object>();
+     using var reader = cmd.ExecuteReader();
+@@ -134,29 +174,37 @@ app.MapGet("/api/products/search", (string? q, HttpContext ctx) =>
+     {
+         results.Add(new
+         {
+-            id = reader.GetValue(0)?.ToString(),
+-            sku = reader.GetValue(1)?.ToString(),
+-            name = reader.GetValue(2)?.ToString(),
+-            price = reader.GetValue(3)?.ToString()
++            id = reader.GetInt32(0),
++            sku = reader.GetString(1),
++            name = reader.GetString(2),
++            price = reader.GetDouble(3)
+         });
+     }
+     return Results.Ok(results);
+ });
+ 
+-// 4. VULNERABILITY #4: STORED XSS (POST & GET /api/tickets)
+-// Stores raw HTML/JS payloads without sanitization or output encoding
++// 4. PATCH #4: Input length validation & HTML encoding for support tickets
+ app.MapPost("/api/tickets", (TicketRequest req, HttpContext ctx) =>
+ {
+-    var user = Authenticate(ctx);
++    var user = Authenticate(ctx, jwtSigningKey);
+     if (user is null) return Results.Unauthorized();
+ 
++    var subject = (req.Subject ?? string.Empty).Trim();
++    var message = (req.Message ?? string.Empty).Trim();
++
++    if (subject.Length == 0 || message.Length == 0)
++        return Results.BadRequest(new { error = "Subject and message are required." });
++
++    if (subject.Length > 120 || message.Length > 2000)
++        return Results.BadRequest(new { error = "Subject (max 120) or message (max 2000) exceeds length limits." });
++
+     using var conn = new SqliteConnection(DbConnectionString);
+     conn.Open();
+     using var cmd = conn.CreateCommand();
+     cmd.CommandText = "INSERT INTO SupportTickets (Author, Subject, Message, CreatedAt) VALUES (@a, @s, @m, @t)";
+-    cmd.Parameters.AddWithValue("@a", user.Username);
+-    cmd.Parameters.AddWithValue("@s", req.Subject ?? "");
+-    cmd.Parameters.AddWithValue("@m", req.Message ?? "");
++    cmd.Parameters.AddWithValue("@a", WebUtility.HtmlEncode(user.Username));
++    cmd.Parameters.AddWithValue("@s", WebUtility.HtmlEncode(subject));
++    cmd.Parameters.AddWithValue("@m", WebUtility.HtmlEncode(message));
+     cmd.Parameters.AddWithValue("@t", DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss"));
+     cmd.ExecuteNonQuery();
+ 
+@@ -165,7 +213,7 @@ app.MapPost("/api/tickets", (TicketRequest req, HttpContext ctx) =>
+ 
+ app.MapGet("/api/tickets", (HttpContext ctx) =>
+ {
+-    var user = Authenticate(ctx);
++    var user = Authenticate(ctx, jwtSigningKey);
+     if (user is null) return Results.Unauthorized();
+ 
+     using var conn = new SqliteConnection(DbConnectionString);
+@@ -189,35 +237,40 @@ app.MapGet("/api/tickets", (HttpContext ctx) =>
+     return Results.Ok(tickets);
+ });
+ 
+-// 5. VULNERABILITY #5: OS COMMAND INJECTION (POST /api/admin/ping)
+-// Passes unsanitized host string straight into /bin/sh -c
++// 5. PATCH #5: Strict host allowlist validation + direct ArgumentList execution (no /bin/sh -c)
+ app.MapPost("/api/admin/ping", (PingRequest req, HttpContext ctx) =>
+ {
+-    var user = Authenticate(ctx);
++    var user = Authenticate(ctx, jwtSigningKey);
+     if (user is null) return Results.Unauthorized();
+     if (!string.Equals(user.Role, "admin", StringComparison.OrdinalIgnoreCase))
+         return Results.StatusCode(403);
+ 
++    var host = (req.Host ?? string.Empty).Trim();
++    if (!IsValidHostTarget(host))
++        return Results.BadRequest(new { error = "Invalid host format. Only valid IPv4/IPv6 addresses or RFC-1123 hostnames are permitted." });
++
+     var psi = new ProcessStartInfo
+     {
+-        FileName = "/bin/sh",
+-        Arguments = $"-c \"ping -c 1 {req.Host}\"",
++        FileName = "ping",
+         RedirectStandardOutput = true,
+         RedirectStandardError = true,
+         UseShellExecute = false
+     };
++    psi.ArgumentList.Add("-c");
++    psi.ArgumentList.Add("1");
++    psi.ArgumentList.Add(host);
+ 
+     using var proc = Process.Start(psi)!;
+     var output = proc.StandardOutput.ReadToEnd() + proc.StandardError.ReadToEnd();
+     proc.WaitForExit(5000);
+ 
+-    return Results.Ok(new { executed = $"ping -c 1 {req.Host}", output });
++    return Results.Ok(new { executed = $"ping -c 1 {host}", output });
+ });
+ 
+-// Admin user directory (reachable via tampered JWT role=admin)
++// Admin user directory (no password hashes exposed)
+ app.MapGet("/api/admin/users", (HttpContext ctx) =>
+ {
+-    var user = Authenticate(ctx);
++    var user = Authenticate(ctx, jwtSigningKey);
+     if (user is null) return Results.Unauthorized();
+     if (!string.Equals(user.Role, "admin", StringComparison.OrdinalIgnoreCase))
+         return Results.StatusCode(403);
+@@ -225,7 +278,7 @@ app.MapGet("/api/admin/users", (HttpContext ctx) =>
+     using var conn = new SqliteConnection(DbConnectionString);
+     conn.Open();
+     using var cmd = conn.CreateCommand();
+-    cmd.CommandText = "SELECT Id, Username, Password, Role, CompanyName FROM Users";
++    cmd.CommandText = "SELECT Id, Username, Role, CompanyName FROM Users";
+ 
+     var users = new List<object>();
+     using var reader = cmd.ExecuteReader();
+@@ -235,9 +288,8 @@ app.MapGet("/api/admin/users", (HttpContext ctx) =>
+         {
+             id = reader.GetInt32(0),
+             username = reader.GetString(1),
+-            password = reader.GetString(2),
+-            role = reader.GetString(3),
+-            companyName = reader.GetString(4)
++            role = reader.GetString(2),
++            companyName = reader.GetString(3)
+         });
+     }
+     return Results.Ok(users);
+@@ -284,16 +336,11 @@ static void InitializeDatabase()
+             CreatedAt TEXT NOT NULL
+         );
+ 
+-        INSERT OR IGNORE INTO Users VALUES
+-            (1, 'alice', 'Alice123!', 'client', 'Acme Corp'),
+-            (2, 'bob', 'Bob123!', 'client', 'Globex Ltd'),
+-            (3, 'admin', 'SuperSecretAdmin99!', 'admin', 'VeroLedger Internal Ops');
+-
+         INSERT OR IGNORE INTO Invoices VALUES
+             (1001, 1, 'Acme Corp', 4250.00, 'Paid', 'ACH Routing: 021000021 | Acct: 88419201 | Approved by Finance'),
+             (1002, 1, 'Acme Corp', 1890.50, 'Pending', 'Net-30 terms | Contact: billing@acme.local'),
+             (1003, 2, 'Globex Ltd', 14800.00, 'Paid', 'CONFIDENTIAL: Wire IBAN GB29NWBK60161331926819 | Executive Retainer'),
+-            (1004, 2, 'Globex Ltd', 6400.00, 'Overdue', 'Escalation hold — Private Tax ID: EIN-94-3829104');
++            (1004, 2, 'Globex Ltd', 6400.00, 'Overdue', 'Escalation hold - Private Tax ID: EIN-94-3829104');
+ 
+         INSERT OR IGNORE INTO Products VALUES
+             (1, 'VL-101', 'Cloud Ledger Standard', 49.00, 0),
+@@ -303,6 +350,30 @@ static void InitializeDatabase()
+         """;
+     cmd.ExecuteNonQuery();
+ 
++    using var checkUsers = conn.CreateCommand();
++    checkUsers.CommandText = "SELECT COUNT(*) FROM Users";
++    if (Convert.ToInt32(checkUsers.ExecuteScalar()) == 0)
++    {
++        var seedUsers = new[]
++        {
++            (1, "alice", HashPassword("Alice123!"), "client", "Acme Corp"),
++            (2, "bob", HashPassword("Bob123!"), "client", "Globex Ltd"),
++            (3, "admin", HashPassword("SuperSecretAdmin99!"), "admin", "VeroLedger Internal Ops")
++        };
++
++        foreach (var (id, username, pwdHash, role, company) in seedUsers)
++        {
++            using var insertUser = conn.CreateCommand();
++            insertUser.CommandText = "INSERT INTO Users (Id, Username, Password, Role, CompanyName) VALUES (@id, @u, @p, @r, @c)";
++            insertUser.Parameters.AddWithValue("@id", id);
++            insertUser.Parameters.AddWithValue("@u", username);
++            insertUser.Parameters.AddWithValue("@p", pwdHash);
++            insertUser.Parameters.AddWithValue("@r", role);
++            insertUser.Parameters.AddWithValue("@c", company);
++            insertUser.ExecuteNonQuery();
++        }
++    }
++
+     using var checkTickets = conn.CreateCommand();
+     checkTickets.CommandText = "SELECT COUNT(*) FROM SupportTickets";
+     if (Convert.ToInt32(checkTickets.ExecuteScalar()) == 0)
+@@ -316,24 +387,74 @@ static void InitializeDatabase()
+     }
+ }
+ 
+-static string CreateJwt(UserClaims user)
++static bool IsValidHostTarget(string host)
+ {
++    if (string.IsNullOrWhiteSpace(host) || host.Length > 253)
++        return false;
++
++    if (IPAddress.TryParse(host, out _))
++        return true;
++
++    return Regex.IsMatch(
++        host,
++        @"^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*$");
++}
++
++static string HashPassword(string password)
++{
++    byte[] salt = RandomNumberGenerator.GetBytes(16);
++    byte[] hash = Rfc2898DeriveBytes.Pbkdf2(
++        Encoding.UTF8.GetBytes(password),
++        salt,
++        iterations: 100_000,
++        HashAlgorithmName.SHA256,
++        outputLength: 32);
++    return $"{Convert.ToBase64String(salt)}:{Convert.ToBase64String(hash)}";
++}
++
++static bool VerifyPassword(string password, string stored)
++{
++    var parts = stored.Split(':');
++    if (parts.Length != 2) return false;
++
++    try
++    {
++        byte[] salt = Convert.FromBase64String(parts[0]);
++        byte[] expectedHash = Convert.FromBase64String(parts[1]);
++        byte[] actualHash = Rfc2898DeriveBytes.Pbkdf2(
++            Encoding.UTF8.GetBytes(password),
++            salt,
++            iterations: 100_000,
++            HashAlgorithmName.SHA256,
++            outputLength: 32);
++        return CryptographicOperations.FixedTimeEquals(actualHash, expectedHash);
++    }
++    catch
++    {
++        return false;
++    }
++}
++
++static string CreateJwt(UserClaims user, byte[] signingKey)
++{
++    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+     var header = Base64UrlEncode(Encoding.UTF8.GetBytes("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"));
+     var payloadJson = JsonSerializer.Serialize(new
+     {
+         sub = user.Sub,
+         username = user.Username,
+         role = user.Role,
+-        company = user.Company
++        company = user.Company,
++        iat = now,
++        exp = now + 3600
+     });
+     var payload = Base64UrlEncode(Encoding.UTF8.GetBytes(payloadJson));
+-    var sig = ComputeHmac($"{header}.{payload}", WeakJwtSecret);
++    var sig = Base64UrlEncode(ComputeHmacBytes($"{header}.{payload}", signingKey));
+     return $"{header}.{payload}.{sig}";
+ }
+ 
+-// VULNERABILITY #2: Broken JWT Validation
+-// Accepts "alg":"none" without signature and trusts payload claims without verifying signature match
+-static UserClaims? Authenticate(HttpContext ctx)
++// PATCH #2: Strict HS256 enforcement, constant-time signature validation, and expiration check
++static UserClaims? Authenticate(HttpContext ctx, byte[] signingKey)
+ {
+     var authHeader = ctx.Request.Headers.Authorization.ToString();
+     if (!authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+@@ -341,35 +462,53 @@ static UserClaims? Authenticate(HttpContext ctx)
+ 
+     var token = authHeader["Bearer ".Length..].Trim();
+     var parts = token.Split('.');
+-    if (parts.Length < 2) return null;
++    if (parts.Length != 3 || string.IsNullOrEmpty(parts[0]) || string.IsNullOrEmpty(parts[1]) || string.IsNullOrEmpty(parts[2]))
++        return null;
++
++    try
++    {
++        var headerJson = Encoding.UTF8.GetString(Base64UrlDecode(parts[0]));
++        using var headerDoc = JsonDocument.Parse(headerJson);
++
++        if (!headerDoc.RootElement.TryGetProperty("alg", out var algProp) ||
++            !string.Equals(algProp.GetString(), "HS256", StringComparison.Ordinal))
++        {
++            return null;
++        }
+ 
+-    var headerJson = Encoding.UTF8.GetString(Base64UrlDecode(parts[0]));
+-    var payloadJson = Encoding.UTF8.GetString(Base64UrlDecode(parts[1]));
++        var expectedSig = ComputeHmacBytes($"{parts[0]}.{parts[1]}", signingKey);
++        var actualSig = Base64UrlDecode(parts[2]);
+ 
+-    using var headerDoc = JsonDocument.Parse(headerJson);
+-    var alg = headerDoc.RootElement.TryGetProperty("alg", out var algProp) ? algProp.GetString() : "none";
++        if (expectedSig.Length != actualSig.Length || !CryptographicOperations.FixedTimeEquals(expectedSig, actualSig))
++            return null;
+ 
+-    // Flaw: skips verification when alg is "none" or signature is stripped
+-    if (!string.Equals(alg, "none", StringComparison.OrdinalIgnoreCase) && parts.Length == 3 && !string.IsNullOrEmpty(parts[2]))
++        var payloadJson = Encoding.UTF8.GetString(Base64UrlDecode(parts[1]));
++        using var payloadDoc = JsonDocument.Parse(payloadJson);
++        var root = payloadDoc.RootElement;
++
++        if (!root.TryGetProperty("exp", out var expProp) ||
++            DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= expProp.GetInt64())
++        {
++            return null;
++        }
++
++        return new UserClaims(
++            root.GetProperty("sub").GetInt32(),
++            root.GetProperty("username").GetString() ?? string.Empty,
++            root.GetProperty("role").GetString() ?? "client",
++            root.TryGetProperty("company", out var c) ? c.GetString() ?? string.Empty : string.Empty
++        );
++    }
++    catch
+     {
+-        // Flaw: checks format only instead of rejecting tampered payloads
+-        _ = ComputeHmac($"{parts[0]}.{parts[1]}", WeakJwtSecret);
++        return null;
+     }
+-
+-    using var payloadDoc = JsonDocument.Parse(payloadJson);
+-    var root = payloadDoc.RootElement;
+-    return new UserClaims(
+-        root.GetProperty("sub").GetInt32(),
+-        root.GetProperty("username").GetString() ?? "",
+-        root.GetProperty("role").GetString() ?? "client",
+-        root.TryGetProperty("company", out var c) ? c.GetString() ?? "" : ""
+-    );
+ }
+ 
+-static string ComputeHmac(string data, string secret)
++static byte[] ComputeHmacBytes(string data, byte[] key)
+ {
+-    using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+-    return Base64UrlEncode(hmac.ComputeHash(Encoding.UTF8.GetBytes(data)));
++    using var hmac = new HMACSHA256(key);
++    return hmac.ComputeHash(Encoding.UTF8.GetBytes(data));
+ }
+ 
+ static string Base64UrlEncode(byte[] input) =>
+diff --git a/app-vulnerable/obj/Debug/net10.0/VeroLedger.GeneratedMSBuildEditorConfig.editorconfig b/app-patched/obj/Debug/net10.0/VeroLedger.GeneratedMSBuildEditorConfig.editorconfig
+index 855ce71..bde096c 100644
+--- a/app-vulnerable/obj/Debug/net10.0/VeroLedger.GeneratedMSBuildEditorConfig.editorconfig
++++ b/app-patched/obj/Debug/net10.0/VeroLedger.GeneratedMSBuildEditorConfig.editorconfig
+@@ -12,13 +12,13 @@ build_property.EntryPointFilePath =
+ build_property._SupportedPlatformList = Linux,macOS,Windows
+ build_property.RootNamespace = VeroLedger
+ build_property.RootNamespace = VeroLedger
+-build_property.ProjectDir = D:\Users\kjayv\source\repos\veroledger\app-vulnerable\
++build_property.ProjectDir = D:\Users\kjayv\source\repos\veroledger\app-patched\
+ build_property.EnableComHosting = 
+ build_property.EnableGeneratedComInterfaceComImportInterop = 
+ build_property.RazorLangVersion = 10.0
+ build_property.SupportLocalizedComponentNames = 
+ build_property.GenerateRazorMetadataSourceChecksumAttributes = 
+-build_property.MSBuildProjectDirectory = D:\Users\kjayv\source\repos\veroledger\app-vulnerable
++build_property.MSBuildProjectDirectory = D:\Users\kjayv\source\repos\veroledger\app-patched
+ build_property._RazorSourceGeneratorDebug = 
+ build_property.EffectiveAnalysisLevelStyle = 10.0
+ build_property.EnableCodeStyleSeverity = 
+diff --git a/app-vulnerable/obj/Debug/net10.0/VeroLedger.assets.cache b/app-patched/obj/Debug/net10.0/VeroLedger.assets.cache
+index deb1aea..d633c72 100644
+Binary files a/app-vulnerable/obj/Debug/net10.0/VeroLedger.assets.cache and b/app-patched/obj/Debug/net10.0/VeroLedger.assets.cache differ
+diff --git a/app-vulnerable/obj/VeroLedger.csproj.nuget.dgspec.json b/app-patched/obj/VeroLedger.csproj.nuget.dgspec.json
+index 1ed85dd..4477318 100644
+--- a/app-vulnerable/obj/VeroLedger.csproj.nuget.dgspec.json
++++ b/app-patched/obj/VeroLedger.csproj.nuget.dgspec.json
+@@ -1,17 +1,17 @@
+ {
+   "format": 1,
+   "restore": {
+-    "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-vulnerable\\VeroLedger.csproj": {}
++    "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-patched\\VeroLedger.csproj": {}
+   },
+   "projects": {
+-    "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-vulnerable\\VeroLedger.csproj": {
++    "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-patched\\VeroLedger.csproj": {
+       "version": "1.0.0",
+       "restore": {
+-        "projectUniqueName": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-vulnerable\\VeroLedger.csproj",
++        "projectUniqueName": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-patched\\VeroLedger.csproj",
+         "projectName": "VeroLedger",
+-        "projectPath": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-vulnerable\\VeroLedger.csproj",
++        "projectPath": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-patched\\VeroLedger.csproj",
+         "packagesPath": "C:\\Users\\kjayv\\.nuget\\packages\\",
+-        "outputPath": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-vulnerable\\obj\\",
++        "outputPath": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-patched\\obj\\",
+         "projectStyle": "PackageReference",
+         "fallbackFolders": [
+           "C:\\Program Files (x86)\\Microsoft Visual Studio\\Shared\\NuGetPackages"
+diff --git a/app-vulnerable/obj/project.assets.json b/app-patched/obj/project.assets.json
+index eb90bba..81357a6 100644
+--- a/app-vulnerable/obj/project.assets.json
++++ b/app-patched/obj/project.assets.json
+@@ -313,11 +313,11 @@
+   "project": {
+     "version": "1.0.0",
+     "restore": {
+-      "projectUniqueName": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-vulnerable\\VeroLedger.csproj",
++      "projectUniqueName": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-patched\\VeroLedger.csproj",
+       "projectName": "VeroLedger",
+-      "projectPath": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-vulnerable\\VeroLedger.csproj",
++      "projectPath": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-patched\\VeroLedger.csproj",
+       "packagesPath": "C:\\Users\\kjayv\\.nuget\\packages\\",
+-      "outputPath": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-vulnerable\\obj\\",
++      "outputPath": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-patched\\obj\\",
+       "projectStyle": "PackageReference",
+       "fallbackFolders": [
+         "C:\\Program Files (x86)\\Microsoft Visual Studio\\Shared\\NuGetPackages"
+diff --git a/app-vulnerable/obj/project.nuget.cache b/app-patched/obj/project.nuget.cache
+index 846d0f3..8367322 100644
+--- a/app-vulnerable/obj/project.nuget.cache
++++ b/app-patched/obj/project.nuget.cache
+@@ -1,8 +1,8 @@
+ {
+   "version": 2,
+-  "dgSpecHash": "ZmvIx503u7Y=",
++  "dgSpecHash": "fyOcnx1vcSE=",
+   "success": true,
+-  "projectFilePath": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-vulnerable\\VeroLedger.csproj",
++  "projectFilePath": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-patched\\VeroLedger.csproj",
+   "expectedPackageFiles": [
+     "C:\\Users\\kjayv\\.nuget\\packages\\microsoft.data.sqlite\\10.0.0\\microsoft.data.sqlite.10.0.0.nupkg.sha512",
+     "C:\\Users\\kjayv\\.nuget\\packages\\microsoft.data.sqlite.core\\10.0.0\\microsoft.data.sqlite.core.10.0.0.nupkg.sha512",
+@@ -16,9 +16,9 @@
+       "code": "NU1903",
+       "level": "Warning",
+       "message": "Package 'SQLitePCLRaw.lib.e_sqlite3' 2.1.11 has a known high severity vulnerability, https://github.com/advisories/GHSA-2m69-gcr7-jv3q",
+-      "projectPath": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-vulnerable\\VeroLedger.csproj",
++      "projectPath": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-patched\\VeroLedger.csproj",
+       "warningLevel": 1,
+-      "filePath": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-vulnerable\\VeroLedger.csproj",
++      "filePath": "D:\\Users\\kjayv\\source\\repos\\veroledger\\app-patched\\VeroLedger.csproj",
+       "libraryId": "SQLitePCLRaw.lib.e_sqlite3",
+       "targetGraphs": [
+         "net10.0"
+diff --git a/app-patched/wwwroot/app.js b/app-patched/wwwroot/app.js
+new file mode 100644
+index 0000000..9fccfa3
+--- /dev/null
++++ b/app-patched/wwwroot/app.js
+@@ -0,0 +1,113 @@
++﻿let token = "";
++
++document.addEventListener("DOMContentLoaded", () => {
++  document.getElementById("loginBtn").addEventListener("click", login);
++  document.getElementById("refreshInvoicesBtn").addEventListener("click", loadMyInvoices);
++  document.getElementById("lookupInvoiceBtn").addEventListener("click", lookupInvoice);
++  document.getElementById("searchProductsBtn").addEventListener("click", searchProducts);
++  document.getElementById("submitTicketBtn").addEventListener("click", submitTicket);
++  document.getElementById("runPingBtn").addEventListener("click", runPing);
++  document.getElementById("loadUsersBtn").addEventListener("click", loadUsers);
++});
++
++async function api(path, options = {}) {
++  const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
++  if (token) headers["Authorization"] = `Bearer ${token}`;
++  const res = await fetch(path, { ...options, headers });
++  const text = await res.text();
++  try { return { status: res.status, data: JSON.parse(text) }; }
++  catch { return { status: res.status, data: text }; }
++}
++
++async function login() {
++  const res = await api("/api/auth/login", {
++    method: "POST",
++    body: JSON.stringify({
++      username: document.getElementById("username").value,
++      password: document.getElementById("password").value
++    })
++  });
++  if (res.status !== 200) {
++    const err = document.getElementById("loginError");
++    err.classList.remove("hidden");
++    err.textContent = JSON.stringify(res.data, null, 2);
++    return;
++  }
++  // Keep JWT in memory only (avoid localStorage XSS exposure)
++  token = res.data.token;
++  document.getElementById("sessionBadge").textContent = `${res.data.user.username} (${res.data.user.role})`;
++  document.getElementById("loginCard").classList.add("hidden");
++  document.getElementById("dashboard").classList.remove("hidden");
++  loadMyInvoices();
++  loadTickets();
++}
++
++async function loadMyInvoices() {
++  const res = await api("/api/invoices");
++  document.getElementById("myInvoicesOut").textContent = JSON.stringify(res.data, null, 2);
++}
++
++async function lookupInvoice() {
++  const id = document.getElementById("invoiceId").value;
++  const res = await api(`/api/invoices/${id}`);
++  document.getElementById("invoiceDetailOut").textContent = JSON.stringify(res.data, null, 2);
++}
++
++async function searchProducts() {
++  const q = encodeURIComponent(document.getElementById("searchQuery").value);
++  const res = await api(`/api/products/search?q=${q}`);
++  document.getElementById("searchOut").textContent = JSON.stringify(res.data, null, 2);
++}
++
++async function submitTicket() {
++  await api("/api/tickets", {
++    method: "POST",
++    body: JSON.stringify({
++      subject: document.getElementById("ticketSubject").value,
++      message: document.getElementById("ticketMessage").value
++    })
++  });
++  document.getElementById("ticketSubject").value = "";
++  document.getElementById("ticketMessage").value = "";
++  loadTickets();
++}
++
++function decodeEntities(str) {
++  const textarea = document.createElement("textarea");
++  textarea.innerHTML = str;
++  return textarea.value;
++}
++
++async function loadTickets() {
++  const res = await api("/api/tickets");
++  const feed = document.getElementById("ticketFeed");
++  feed.replaceChildren();
++
++  for (const t of res.data) {
++    const wrapper = document.createElement("div");
++    wrapper.className = "ticket";
++
++    const strong = document.createElement("strong");
++    strong.textContent = decodeEntities(t.subject);
++
++    const author = document.createElement("small");
++    author.textContent = ` (${decodeEntities(t.author)})`;
++
++    const body = document.createElement("div");
++    body.textContent = decodeEntities(t.message);
++
++    wrapper.append(strong, author, body);
++    feed.appendChild(wrapper);
++  }
++}
++
++async function runPing() {
++  const host = document.getElementById("pingHost").value;
++  const res = await api("/api/admin/ping", { method: "POST", body: JSON.stringify({ host }) });
++  document.getElementById("adminOut").textContent = JSON.stringify(res.data, null, 2);
++}
++
++async function loadUsers() {
++  const res = await api("/api/admin/users");
++  document.getElementById("adminOut").textContent = JSON.stringify(res.data, null, 2);
++}
+diff --git a/app-vulnerable/wwwroot/index.html b/app-patched/wwwroot/index.html
+index f049339..967c9e6 100644
+--- a/app-vulnerable/wwwroot/index.html
++++ b/app-patched/wwwroot/index.html
+@@ -1,9 +1,9 @@
+-<!DOCTYPE html>
++﻿<!DOCTYPE html>
+ <html lang="en">
+ <head>
+   <meta charset="UTF-8" />
+   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+-  <title>VeroLedger — B2B Client & Invoice Portal</title>
++  <title>VeroLedger — B2B Client &amp; Invoice Portal</title>
+   <style>
+     body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 2rem; }
+     .container { max-width: 960px; margin: 0 auto; }
+@@ -36,32 +36,32 @@
+       <p style="font-size: 0.85rem; color: #94a3b8;">Demo client account: <code>alice</code> / <code>Alice123!</code></p>
+       <input id="username" placeholder="Username" value="alice" />
+       <input id="password" type="password" placeholder="Password" value="Alice123!" />
+-      <button onclick="login()">Sign In</button>
++      <button id="loginBtn" type="button">Sign In</button>
+       <pre id="loginError" class="hidden"></pre>
+     </div>
+ 
+     <div id="dashboard" class="grid hidden">
+       <div class="card">
+         <h2>My Invoices &amp; Lookup</h2>
+-        <button onclick="loadMyInvoices()">Refresh My Invoices</button>
++        <button id="refreshInvoicesBtn" type="button">Refresh My Invoices</button>
+         <pre id="myInvoicesOut">Click Refresh to load assigned invoices...</pre>
+         <input id="invoiceId" type="number" placeholder="Invoice ID (e.g., 1001)" value="1001" />
+-        <button onclick="lookupInvoice()">Fetch Invoice Details</button>
++        <button id="lookupInvoiceBtn" type="button">Fetch Invoice Details</button>
+         <pre id="invoiceDetailOut"></pre>
+       </div>
+ 
+       <div class="card">
+         <h2>Product Catalog Search</h2>
+         <input id="searchQuery" placeholder="Search products (e.g., Ledger)" value="Ledger" />
+-        <button onclick="searchProducts()">Search Catalog</button>
++        <button id="searchProductsBtn" type="button">Search Catalog</button>
+         <pre id="searchOut"></pre>
+       </div>
+ 
+       <div class="card">
+         <h2>Support Tickets</h2>
+-        <input id="ticketSubject" placeholder="Subject" />
+-        <textarea id="ticketMessage" rows="3" placeholder="Describe your billing question..."></textarea>
+-        <button onclick="submitTicket()">Submit Ticket</button>
++        <input id="ticketSubject" maxlength="120" placeholder="Subject" />
++        <textarea id="ticketMessage" rows="3" maxlength="2000" placeholder="Describe your billing question..."></textarea>
++        <button id="submitTicketBtn" type="button">Submit Ticket</button>
+         <div id="ticketFeed"></div>
+       </div>
+ 
+@@ -69,97 +69,13 @@
+         <h2>Admin Diagnostics Console</h2>
+         <p style="font-size: 0.85rem; color: #94a3b8;">Restricted to <code>admin</code> role JWTs.</p>
+         <input id="pingHost" placeholder="Target host (e.g., 127.0.0.1)" value="127.0.0.1" />
+-        <button onclick="runPing()">Run Connectivity Check</button>
+-        <button onclick="loadUsers()">List All Portal Users</button>
++        <button id="runPingBtn" type="button">Run Connectivity Check</button>
++        <button id="loadUsersBtn" type="button">List All Portal Users</button>
+         <pre id="adminOut"></pre>
+       </div>
+     </div>
+   </div>
+ 
+-  <script>
+-    let token = "";
+-
+-    async function api(path, options = {}) {
+-      const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+-      if (token) headers["Authorization"] = `Bearer ${token}`;
+-      const res = await fetch(path, { ...options, headers });
+-      const text = await res.text();
+-      try { return { status: res.status, data: JSON.parse(text) }; }
+-      catch { return { status: res.status, data: text }; }
+-    }
+-
+-    async function login() {
+-      const res = await api("/api/auth/login", {
+-        method: "POST",
+-        body: JSON.stringify({
+-          username: document.getElementById("username").value,
+-          password: document.getElementById("password").value
+-        })
+-      });
+-      if (res.status !== 200) {
+-        const err = document.getElementById("loginError");
+-        err.classList.remove("hidden");
+-        err.textContent = JSON.stringify(res.data, null, 2);
+-        return;
+-      }
+-      token = res.data.token;
+-      localStorage.setItem("vl_token", token);
+-      document.getElementById("sessionBadge").textContent = `${res.data.user.username} (${res.data.user.role})`;
+-      document.getElementById("loginCard").classList.add("hidden");
+-      document.getElementById("dashboard").classList.remove("hidden");
+-      loadMyInvoices();
+-      loadTickets();
+-    }
+-
+-    async function loadMyInvoices() {
+-      const res = await api("/api/invoices");
+-      document.getElementById("myInvoicesOut").textContent = JSON.stringify(res.data, null, 2);
+-    }
+-
+-    async function lookupInvoice() {
+-      const id = document.getElementById("invoiceId").value;
+-      const res = await api(`/api/invoices/${id}`);
+-      document.getElementById("invoiceDetailOut").textContent = JSON.stringify(res.data, null, 2);
+-    }
+-
+-    async function searchProducts() {
+-      const q = encodeURIComponent(document.getElementById("searchQuery").value);
+-      const res = await api(`/api/products/search?q=${q}`);
+-      document.getElementById("searchOut").textContent = JSON.stringify(res.data, null, 2);
+-    }
+-
+-    async function submitTicket() {
+-      await api("/api/tickets", {
+-        method: "POST",
+-        body: JSON.stringify({
+-          subject: document.getElementById("ticketSubject").value,
+-          message: document.getElementById("ticketMessage").value
+-        })
+-      });
+-      document.getElementById("ticketSubject").value = "";
+-      document.getElementById("ticketMessage").value = "";
+-      loadTickets();
+-    }
+-
+-    async function loadTickets() {
+-      const res = await api("/api/tickets");
+-      const feed = document.getElementById("ticketFeed");
+-      // Intentionally renders unescaped HTML to demonstrate Stored XSS
+-      feed.innerHTML = res.data.map(t =>
+-        `<div class="ticket"><strong>${t.subject}</strong> <small>(${t.author})</small><div>${t.message}</div></div>`
+-      ).join("");
+-    }
+-
+-    async function runPing() {
+-      const host = document.getElementById("pingHost").value;
+-      const res = await api("/api/admin/ping", { method: "POST", body: JSON.stringify({ host }) });
+-      document.getElementById("adminOut").textContent = JSON.stringify(res.data, null, 2);
+-    }
+-
+-    async function loadUsers() {
+-      const res = await api("/api/admin/users");
+-      document.getElementById("adminOut").textContent = JSON.stringify(res.data, null, 2);
+-    }
+-  </script>
++  <script src="/app.js"></script>
+ </body>
+ </html>
